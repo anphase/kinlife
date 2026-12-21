@@ -101,6 +101,11 @@ pip install -e '.[dev]'
 scripts/check.sh   # ruff, mypy (strict) and pytest
 ```
 
+The `nzira/` folder holds a [Nzira](https://nzira.dev) spec of what Kinlife promises and
+which code carries it out. A change to a promise updates the spec in the same change.
+Maintainers with the Nzira command line tool check it against the code with
+`nzira check nzira` and `nzira drift nzira --repo .`.
+
 ## Roadmap
 
 A browser version (no server) with painting, species colours and population graphs,

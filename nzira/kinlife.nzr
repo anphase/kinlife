@@ -1,0 +1,198 @@
+# Kinlife: Conway's Game of Life where cells belong to species, as it is today and where it
+# is going. Read with `nzira explain kinlife.evolve nzira`; check with `nzira check nzira` and
+# `nzira drift nzira --repo .` (handlers resolve through nzira.json to src/kinlife).
+# A change to a promise, a decision or a target updates this file in the same branch.
+
+# --- Types
+
+type RuleName = life | highlife | daynight | brain
+
+type RunRequest:
+  seed_file: String
+  padding: Int            # -p, empty cells added around the seed
+  padding_given: Bool     # false when -p was left out; see default_padding
+  wrap: Bool              # --wrap
+  rule: RuleName          # --rule
+  rng_seed: Int?          # --rng-seed; none seeds from the system
+  plain: Bool             # --plain
+  interactive: Bool       # stdin and stdout are both terminals
+  generations: Int        # -n, steps printed in plain mode after the first frame
+  interval: Duration      # -t, time between generations
+
+type RunEnd = finished | usage_error(reason: String) | interrupted
+
+type Display = full_screen | plain
+
+type SeedText = Read(text: String) | Unreadable(reason: String)
+
+# A grid is a rectangle of rows. '.' is an empty cell (the parser turns whitespace into '.'),
+# '~' is a dying cell in Brian's Brain with no species, and any other printable character
+# is a live cell whose species is that character.
+type Grid:
+  rows: List[String]
+
+type Parsed = Valid(grid: Grid) | Rejected(reason: String)
+
+type Padded = Padded(grid: Grid)
+
+# A grid with the settings that advance it: kinlife.engine.Simulation.
+type Sim = Ready(grid: Grid, wrap: Bool, rule: RuleName, rng_seed: Int?)
+
+# The full-screen session: a Sim and the time between generations (kinlife.ui.Session).
+type Session = Live(sim: Sim, interval: Duration)
+
+type Next = Stepped(grid: Grid)
+
+type Options = valid | invalid(reason: String)
+
+type Screen = Shown | NoTerminal
+
+type SlateRequest:
+  out: String
+  rows: Int
+  cols: Int
+  force: Bool
+
+type SlateEnd = written | declined | failed(reason: String)
+
+# --- Features: what Kinlife does today
+
+feature kinlife.evolve:
+  why: "Run a seed file as a Game of Life in which every live cell belongs to a species, so populations compete for territory."
+  input: RunRequest
+  output: RunEnd
+  uses: run_seed, main, step
+  promises:
+    - "Under --rule life, the default, a live cell with 2 or 3 live neighbours survives and keeps its species, otherwise it dies, and an empty cell with exactly 3 live neighbours is born."
+    - "Under every rule a newborn takes the species most of its parents share, a tie broken at random; a surviving cell keeps its species."
+    - "Under --rule life with one species the run is exactly Conway's Game of Life."
+    - "The tie-break is the only randomness, and --rng-seed makes a run reproducible."
+    - "--rule highlife is B36/S23, daynight is B3678/S34678 and brain is Brian's Brain, whose dying cells (~) have no species, count as no neighbour and are not in the population."
+    - "Cells beyond the edge are empty unless --wrap joins opposite edges into a torus."
+    - "Whitespace in a seed is an empty cell, and ~ is reserved for dying cells."
+    - "A seed file that cannot be read, is not UTF-8, is empty, is not rectangular or holds an unprintable character other than whitespace ends the run with exit 2 and a message naming the file, and for a bad character its line and column."
+    - "A negative --padding, --time-interval or --generations ends the run with exit 2 before the seed file is read."
+    - "In plain mode each frame's header shows the generation and the live count of each species, largest first, or extinct."
+    - "Without a terminal, or with --plain, the run prints the first frame and then -n generations as text; where curses cannot start it falls back to text."
+    - "Ctrl-C in plain mode exits with status 130."
+    - "Kinlife has no runtime dependencies, no network, no stored data and no sign-in."
+    - "seeds/ holds glider.txt, gosper-gun.txt, r-pentomino.txt and competing-populations.txt, and every one parses."
+
+feature kinlife.play:
+  why: "Let a person watch and steer a run in the full-screen terminal UI."
+  input: RunRequest
+  output: RunEnd
+  uses: run_seed, main, run_curses
+  promises:
+    - "space or p pauses and resumes, s steps one generation and pauses, + and - change the speed within 0.005 s and 2 s per generation, w toggles wrap-around edges and q quits."
+    - "r restarts from the seed and keeps the current wrap setting."
+    - "On a colour terminal species are drawn from a palette of twelve styles (six colours, plain and bold), reused beyond twelve species; a monochrome terminal draws them all alike."
+    - "The header shows the generation, the state, the speed, the edges and each species' live count."
+    - "The terminal is restored when the UI exits."
+  # Known gap, not a promise: under --rule brain the full-screen UI stops with KeyError '~'
+  # when it draws the first dying cell (ui.py gives styles only to live species). Plain mode
+  # is unaffected.
+
+feature kinlife.slate:
+  why: "Give a person a blank rectangle to draw a seed in."
+  input: SlateRequest
+  output: SlateEnd
+  uses: write_slate
+  promises:
+    - "kinlife-slate writes a rows by cols rectangle of '.' to the named file (seed.txt, 35 by 100, by default)."
+    - "An existing file is overwritten only with --force or a yes at the [Y/n] prompt, where Enter means yes; any other answer, or no one to ask, leaves it alone with exit status 1."
+    - "Negative --rows or --cols exit with status 2 and write nothing."
+
+# --- Decisions
+
+# -p wins; without it a torus gets no padding and bounded edges get 5 cells.
+fn default_padding(request: RunRequest) -> Int:
+  return when request.padding_given then request.padding else when request.wrap then 0 else 5
+
+# Option checks, in the order kinlife.cli.main makes them, before the seed file is opened.
+fn check_options(request: RunRequest) -> Options:
+  return when default_padding(request) < 0 then Options.invalid("--padding must not be negative.") else when request.interval < 0s then Options.invalid("--time-interval must not be negative.") else when request.generations < 0 then Options.invalid("--generations must not be negative.") else Options.valid
+
+# Full screen only when it was not turned off with --plain and both stdin and stdout are
+# terminals. Plain output on a terminal (live) redraws in place, paced by -t; piped output
+# appends frames with no pause.
+fn choose_display(request: RunRequest) -> Display:
+  return when request.interactive and not request.plain then Display.full_screen else Display.plain
+
+# --- Tasks, bound to the code that does them (nzira.json maps kinlife to src/kinlife)
+
+# The command itself, which run_seed describes step by step. A workflow cannot carry a
+# handler, so this task keeps kinlife.cli.main under drift and guard.
+task main(argv: List[String]) -> RunEnd:
+  handler: py("kinlife.cli.main")
+
+# Inline in kinlife.cli.main (Path.read_text with encoding utf-8-sig), so no function to bind.
+task read_seed(request: RunRequest) -> SeedText:
+  handler: agent("cli")
+
+task parse_seed(text: String) -> Parsed:
+  handler: py("kinlife.engine.parse_seed")
+
+task pad(grid: Grid, margin: Int) -> Padded:
+  handler: py("kinlife.engine.pad")
+
+# One generation: survival, birth, inheritance and edges. Simulation.step calls it once per
+# generation inside run_plain and run_curses; the language has no loop, so kinlife.evolve
+# names it directly.
+task step(grid: Grid, wrap: Bool, rng: Int?, rule: RuleName) -> Next:
+  handler: py("kinlife.engine.step")
+
+task run_curses(session: Session) -> Screen:
+  handler: py("kinlife.ui.run_curses")
+
+task run_plain(sim: Sim, generations: Int, interval: Duration, out: String, live: Bool) -> RunEnd:
+  handler: py("kinlife.render.run_plain")
+
+# argv is -o OUT -r ROWS -c COLS, and -f for force.
+task slate_main(request: SlateRequest) -> SlateEnd:
+  handler: py("kinlife.slate.main")
+
+# --- Workflows
+
+workflow run_seed(request: RunRequest) -> RunEnd:
+  match check_options(request):
+    invalid(reason) => return RunEnd.usage_error(reason)
+    valid => continue
+  match run read_seed(request):
+    Unreadable(reason) => return RunEnd.usage_error(reason)
+    Read(text) =>
+      match run parse_seed(text):
+        Rejected(reason) => return RunEnd.usage_error(reason)
+        Valid(grid) =>
+          match run pad(grid, default_padding(request)):
+            Padded(start) =>
+              let sim = Sim.Ready(start, request.wrap, request.rule, request.rng_seed)
+              match choose_display(request):
+                full_screen =>
+                  match run run_curses(Session.Live(sim, request.interval)):
+                    Shown => return RunEnd.finished
+                    NoTerminal => return run run_plain(sim, request.generations, request.interval, "stdout", request.interactive)
+                plain => return run run_plain(sim, request.generations, request.interval, "stdout", request.interactive)
+
+workflow write_slate(request: SlateRequest) -> SlateEnd:
+  return run slate_main(request)
+
+
+check seeds_parse:
+  claim: "Every file in seeds/ parses as a valid grid."
+  subject: kinlife.evolve
+  evidence: "tests/test_seeds.py"
+
+# --- Where it runs
+
+# Installed from source with pip on the user's machine; nothing is hosted.
+target kinlife.cli:
+  surface: cli
+  serves: kinlife.evolve, kinlife.play, kinlife.slate
+
+# --- Where it is going (planned, as the README's Roadmap says; the language has no "planned"
+# form yet, so this stays a comment rather than a declaration that would claim it exists)
+#
+# feature kinlife.browser (planned):
+#   why: "A browser version, with no server, with painting, species colours and population
+#         graphs."

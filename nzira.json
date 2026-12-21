@@ -1,0 +1,5 @@
+{
+  "handlers": {
+    "kinlife": "src/kinlife"
+  }
+}
