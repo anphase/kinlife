@@ -107,7 +107,10 @@ feature kinlife.slate:
 
 # -p wins; without it a torus gets no padding and bounded edges get 5 cells.
 fn default_padding(request: RunRequest) -> Int:
-  return when request.padding_given then request.padding else when request.wrap then 0 else 5
+  return when:
+    request.padding_given => request.padding
+    request.wrap          => 0
+    else                  => 5
 
 # Option checks, in the order kinlife.cli.main makes them, before the seed file is opened.
 fn check_options(request: RunRequest) -> Options:
